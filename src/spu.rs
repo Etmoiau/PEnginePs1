@@ -748,8 +748,8 @@ impl Spu {
                 self.cur_main_left = ml;
                 self.cur_main_right = mr;
 
-                mix_left = ((mix_left * ml) >> 14).clamp(-32768, 32767);
-                mix_right = ((mix_right * mr) >> 14).clamp(-32768, 32767);
+                mix_left = soft_clip_i16((mix_left * ml) >> 14);
+                mix_right = soft_clip_i16((mix_right * mr) >> 14);
             } else {
                 mix_left = 0;
                 mix_right = 0;
@@ -991,6 +991,22 @@ impl Spu {
         }
         self.transfer_addr = self.transfer_addr.wrapping_add(1) & 0x0003_FFFF;
         val
+    }
+}
+
+#[inline(always)]
+fn soft_clip_i16(sample: i32) -> i32 {
+    const KNEE: i32 = 28000;
+    const MAX_OUT: i32 = 32767;
+    const HEADROOM: i32 = MAX_OUT - KNEE; // 4767
+    let abs = sample.saturating_abs();
+    if abs <= KNEE {
+        sample
+    } else {
+        let excess = (abs - KNEE) as f32;
+        let compressed = KNEE as f32 + (HEADROOM as f32) * (excess / (excess + HEADROOM as f32));
+        let mag = (compressed as i32).min(MAX_OUT);
+        if sample < 0 { -mag } else { mag }
     }
 }
 

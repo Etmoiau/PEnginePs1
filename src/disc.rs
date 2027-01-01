@@ -1,26 +1,52 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+
+use chd::Chd;
 
 const CACHE_SECTORS: usize = 32; // Buffer ultraleve de ~75 KB (zero desperdício de RAM)
 
+enum DiscBackend {
+    Raw {
+        file: File,
+        sector_size: usize,
+        header_size: usize,
+        cache_base_lba: u32,
+        cache_num_sectors: usize,
+        cache_buffer: Vec<u8>,
+    },
+    Chd {
+        chd: Chd<BufReader<File>>,
+        unit_bytes: usize,
+        frames_per_hunk: usize,
+        hunk_count: u32,
+        cached_hunk: u32,
+        hunk_buf: Vec<u8>,
+        cmp_buf: Vec<u8>,
+    },
+}
+
 pub struct Disc {
-    file: File,
+    backend: DiscBackend,
     pub sector_size: usize,
     pub header_size: usize,
-    cache_base_lba: u32,
-    cache_num_sectors: usize,
-    cache_buffer: Vec<u8>,
 }
 
 impl Disc {
-    /// Abre uma imagem .cue, .bin ou .iso.
+    /// Abre uma imagem .cue, .bin, .iso ou .chd.
     pub fn open(path_str: &str) -> Result<Self, String> {
         let path = Path::new(path_str);
-        let is_cue = path
+        let ext = path
             .extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("cue"));
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if ext == "chd" {
+            return Self::open_chd(path);
+        }
+
+        let is_cue = ext == "cue";
         let actual_path = if is_cue {
             let content = std::fs::read_to_string(path)
                 .map_err(|e| format!("Erro ao ler .cue: {e}"))?;
@@ -58,70 +84,174 @@ impl Disc {
 
         let cache_buffer = vec![0u8; sector_size * CACHE_SECTORS];
         Ok(Self {
-            file,
+            backend: DiscBackend::Raw {
+                file,
+                sector_size,
+                header_size,
+                cache_base_lba: u32::MAX,
+                cache_num_sectors: 0,
+                cache_buffer,
+            },
             sector_size,
             header_size,
-            cache_base_lba: u32::MAX,
-            cache_num_sectors: 0,
-            cache_buffer,
         })
     }
 
-    /// Preenche o cache de setores a partir do LBA solicitado em uma única chamada ao SO.
-    fn fill_cache(&mut self, lba: u32) -> Result<(), String> {
-        let offset = (lba as u64) * (self.sector_size as u64);
-        self.file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    fn open_chd(path: &Path) -> Result<Self, String> {
+        let file = File::open(path)
+            .map_err(|e| format!("Erro ao abrir CHD '{}': {e}", path.display()))?;
+        let chd = Chd::open(BufReader::new(file), None)
+            .map_err(|e| format!("Erro ao decodificar CHD '{}': {e:?}", path.display()))?;
 
-        let mut total_read = 0;
-        let target_len = self.cache_buffer.len();
-        while total_read < target_len {
-            match self.file.read(&mut self.cache_buffer[total_read..]) {
-                Ok(0) => break,
-                Ok(n) => total_read += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.to_string()),
-            }
+        let hunk_size = chd.header().hunk_size() as usize;
+        let hunk_count = chd.header().hunk_count();
+        let raw_unit_bytes = chd.header().unit_bytes() as usize;
+        let unit_bytes = if raw_unit_bytes == 0 { 2448 } else { raw_unit_bytes };
+        let frames_per_hunk = hunk_size / unit_bytes;
+        if frames_per_hunk == 0 {
+            return Err(format!(
+                "CHD inválido: hunk_size ({hunk_size}) menor que unit_bytes ({unit_bytes})"
+            ));
         }
 
-        let sectors_read = total_read / self.sector_size;
-        if sectors_read == 0 {
-            return Err("Fim do arquivo de imagem do CD atingido.".to_string());
-        }
-        self.cache_base_lba = lba;
-        self.cache_num_sectors = sectors_read;
-        Ok(())
+        let (sector_size, header_size) = if unit_bytes >= 2352 { (2352, 24) } else { (2048, 0) };
+        println!("Imagem CHD aberta : {}", path.display());
+        println!(
+            "Formato CHD       : {} hunks, {} bytes/unit, {} setores/hunk",
+            hunk_count, unit_bytes, frames_per_hunk
+        );
+
+        let hunk_buf = chd.get_hunksized_buffer();
+        Ok(Self {
+            backend: DiscBackend::Chd {
+                chd,
+                unit_bytes,
+                frames_per_hunk,
+                hunk_count,
+                cached_hunk: u32::MAX,
+                hunk_buf,
+                cmp_buf: Vec::new(),
+            },
+            sector_size,
+            header_size,
+        })
     }
 
     /// Lê os 2048 bytes de dados de um setor LBA diretamente do cache em RAM.
     pub fn read_sector_data(&mut self, lba: u32) -> Result<[u8; 2048], String> {
-        if lba < self.cache_base_lba || lba >= self.cache_base_lba.saturating_add(self.cache_num_sectors as u32) {
-            self.fill_cache(lba)?;
-        }
+        match &mut self.backend {
+            DiscBackend::Raw {
+                file,
+                sector_size,
+                header_size,
+                cache_base_lba,
+                cache_num_sectors,
+                cache_buffer,
+            } => {
+                if lba < *cache_base_lba
+                    || lba >= cache_base_lba.saturating_add(*cache_num_sectors as u32)
+                {
+                    fill_raw_cache(file, *sector_size, cache_buffer, cache_base_lba, cache_num_sectors, lba)?;
+                }
 
-        let rel_sector = (lba - self.cache_base_lba) as usize;
-        let start = rel_sector * self.sector_size + self.header_size;
-        let mut buffer = [0u8; 2048];
-        buffer.copy_from_slice(&self.cache_buffer[start..start + 2048]);
-        Ok(buffer)
+                let rel_sector = (lba - *cache_base_lba) as usize;
+                let start = rel_sector * *sector_size + *header_size;
+                let mut buffer = [0u8; 2048];
+                buffer.copy_from_slice(&cache_buffer[start..start + 2048]);
+                Ok(buffer)
+            }
+            DiscBackend::Chd {
+                chd,
+                unit_bytes,
+                frames_per_hunk,
+                hunk_count,
+                cached_hunk,
+                hunk_buf,
+                cmp_buf,
+            } => {
+                let offset = read_chd_frame_offset(
+                    chd,
+                    *unit_bytes,
+                    *frames_per_hunk,
+                    *hunk_count,
+                    cached_hunk,
+                    hunk_buf,
+                    cmp_buf,
+                    lba,
+                )?;
+                let mut buffer = [0u8; 2048];
+                if *unit_bytes >= 2352 {
+                    let frame = &hunk_buf[offset..offset + 2352];
+                    let is_raw_sync = frame[0] == 0
+                        && frame[11] == 0
+                        && frame[1..11].iter().all(|&b| b == 0xFF);
+                    let payload_off = if is_raw_sync { 24 } else { 0 };
+                    buffer.copy_from_slice(&frame[payload_off..payload_off + 2048]);
+                } else {
+                    buffer.copy_from_slice(&hunk_buf[offset..offset + 2048]);
+                }
+                Ok(buffer)
+            }
+        }
     }
 
     /// Lê um setor bruto para o DMA do CD-ROM diretamente do cache em RAM.
     pub fn read_sector_raw(&mut self, lba: u32, out: &mut [u8; 2352]) -> Result<(), String> {
-        if lba < self.cache_base_lba || lba >= self.cache_base_lba.saturating_add(self.cache_num_sectors as u32) {
-            self.fill_cache(lba)?;
-        }
+        match &mut self.backend {
+            DiscBackend::Raw {
+                file,
+                sector_size,
+                header_size: _,
+                cache_base_lba,
+                cache_num_sectors,
+                cache_buffer,
+            } => {
+                if lba < *cache_base_lba
+                    || lba >= cache_base_lba.saturating_add(*cache_num_sectors as u32)
+                {
+                    fill_raw_cache(file, *sector_size, cache_buffer, cache_base_lba, cache_num_sectors, lba)?;
+                }
 
-        let rel_sector = (lba - self.cache_base_lba) as usize;
-        let start = rel_sector * self.sector_size;
-        let end = start + self.sector_size;
+                let rel_sector = (lba - *cache_base_lba) as usize;
+                let start = rel_sector * *sector_size;
+                let end = start + *sector_size;
 
-        if self.sector_size == 2352 {
-            out.copy_from_slice(&self.cache_buffer[start..end]);
-        } else {
-            out.fill(0);
-            out[24..2072].copy_from_slice(&self.cache_buffer[start..end]);
+                if *sector_size == 2352 {
+                    out.copy_from_slice(&cache_buffer[start..end]);
+                } else {
+                    out.fill(0);
+                    out[24..2072].copy_from_slice(&cache_buffer[start..end]);
+                }
+                Ok(())
+            }
+            DiscBackend::Chd {
+                chd,
+                unit_bytes,
+                frames_per_hunk,
+                hunk_count,
+                cached_hunk,
+                hunk_buf,
+                cmp_buf,
+            } => {
+                let offset = read_chd_frame_offset(
+                    chd,
+                    *unit_bytes,
+                    *frames_per_hunk,
+                    *hunk_count,
+                    cached_hunk,
+                    hunk_buf,
+                    cmp_buf,
+                    lba,
+                )?;
+                if *unit_bytes >= 2352 {
+                    out.copy_from_slice(&hunk_buf[offset..offset + 2352]);
+                } else {
+                    out.fill(0);
+                    out[24..2072].copy_from_slice(&hunk_buf[offset..offset + 2048]);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Lê SYSTEM.CNF na ISO9660 e extrai o executável de boot indicado em BOOT.
@@ -166,6 +296,66 @@ impl Disc {
         result.truncate(size);
         Ok(result)
     }
+}
+
+/// Preenche o cache de setores para imagens .bin/.iso/.cue em uma única chamada ao SO.
+fn fill_raw_cache(
+    file: &mut File,
+    sector_size: usize,
+    cache_buffer: &mut [u8],
+    cache_base_lba: &mut u32,
+    cache_num_sectors: &mut usize,
+    lba: u32,
+) -> Result<(), String> {
+    let offset = (lba as u64) * (sector_size as u64);
+    file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+
+    let mut total_read = 0;
+    let target_len = cache_buffer.len();
+    while total_read < target_len {
+        match file.read(&mut cache_buffer[total_read..]) {
+            Ok(0) => break,
+            Ok(n) => total_read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+
+    let sectors_read = total_read / sector_size;
+    if sectors_read == 0 {
+        return Err("Fim do arquivo de imagem do CD atingido.".to_string());
+    }
+    *cache_base_lba = lba;
+    *cache_num_sectors = sectors_read;
+    Ok(())
+}
+
+/// Garante que o hunk contendo `lba` está descomprimido em `hunk_buf` e retorna o offset do frame.
+#[allow(clippy::too_many_arguments)]
+fn read_chd_frame_offset(
+    chd: &mut Chd<BufReader<File>>,
+    unit_bytes: usize,
+    frames_per_hunk: usize,
+    hunk_count: u32,
+    cached_hunk: &mut u32,
+    hunk_buf: &mut Vec<u8>,
+    cmp_buf: &mut Vec<u8>,
+    lba: u32,
+) -> Result<usize, String> {
+    let hunk_num = lba / frames_per_hunk as u32;
+    if hunk_num >= hunk_count {
+        return Err("Fim do arquivo CHD atingido.".to_string());
+    }
+    if *cached_hunk != hunk_num {
+        let mut hunk = chd
+            .hunk(hunk_num)
+            .map_err(|e| format!("Erro ao acessar hunk {hunk_num} do CHD: {e:?}"))?;
+        hunk.read_hunk_in(cmp_buf, hunk_buf)
+            .map_err(|e| format!("Erro ao descomprimir hunk {hunk_num} do CHD: {e:?}"))?;
+        *cached_hunk = hunk_num;
+    }
+    let frame_in_hunk = (lba % frames_per_hunk as u32) as usize;
+    Ok(frame_in_hunk * unit_bytes)
 }
 
 fn find_file_in_dir(dir_data: &[u8], target_name: &str) -> Option<(u32, usize)> {

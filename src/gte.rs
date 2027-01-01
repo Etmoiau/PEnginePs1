@@ -391,10 +391,19 @@ impl Gte {
         let sx = (raw_x >> 16).clamp(-1024, 1023) as i16;
         let sy = (raw_y >> 16).clamp(-1024, 1023) as i16;
 
-        let prec_x = (raw_x as f32) / 65536.0;
-        let prec_y = (raw_y as f32) / 65536.0;
-        let prec_w = 1.0 / (sz_val.max(1) as f32);
-        crate::pgxp::record_pgxp(sx, sy, prec_x, prec_y, prec_w);
+        // Preserve the fractional rotation and depth before IR truncation.
+        // Saturated coordinates must not move off the emulated screen.
+        if shift == 12 && sz_val > self.h / 2 && z_shifted <= 65535
+            && self.mac[1] == self.ir[1] as i32 && self.mac[2] == self.ir[2] as i32
+        {
+            let inv_z = 4096.0 / z as f64;
+            let scale = self.h as f64 * inv_z / 4096.0;
+            let px = self.ofx as f64 / 65536.0 + x as f64 * scale;
+            let py = self.ofy as f64 / 65536.0 + y as f64 * scale;
+            if (px - sx as f64).abs() <= 2.0 && (py - sy as f64).abs() <= 2.0 {
+                crate::pgxp::record_pgxp(sx, sy, px as f32, py as f32, inv_z as f32);
+            }
+        }
 
         self.sxy[0] = self.sxy[1];
         self.sxy[1] = self.sxy[2];

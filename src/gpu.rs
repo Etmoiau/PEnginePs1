@@ -23,6 +23,7 @@ pub enum InternalResolution {
     Native1x = 1,
     Hd2x = 2,
     FullHd4x = 4,
+    Ultra6x = 6,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,6 +44,7 @@ pub struct GpuConfig {
     pub shader: ShaderEffect,
     pub internal_res: InternalResolution,
     pub widescreen_hack: bool,
+    pub aa_mode: u8, // 0=Desativado, 1=FXAA Suave, 2=SSAA + FXAA Maximo
 }
 
 impl Default for GpuConfig {
@@ -51,10 +53,11 @@ impl Default for GpuConfig {
             render_mode: RenderMode::Hardware,
             bilinear_filter: false,
             perspective_correct: false,
-            pgxp_enabled: false,
+            pgxp_enabled: true,
             shader: ShaderEffect::None,
-            internal_res: InternalResolution::Native1x,
+            internal_res: InternalResolution::FullHd4x,
             widescreen_hack: false,
+            aa_mode: 2,
         }
     }
 }
@@ -143,6 +146,11 @@ pub struct Gpu {
     /// Perfilamento (modo --bench): tempo acumulado executando comandos GP0
     pub perf_enabled: bool,
     pub perf_gp0_ns: u64,
+    // Low 16 bits: last native layer. High 16: first triangle allowed
+    // over it (one-based), or zero to keep the previous frame's samples.
+    pub hw_base: Vec<u32>,
+    pub native_rows: std::ops::Range<usize>,
+    pub hw_vertices: Vec<crate::gpu_hw::HwVertex>,
 }
 
 impl Gpu {
@@ -203,6 +211,9 @@ impl Gpu {
             trans_words_remaining: 0,
             perf_enabled: false,
             perf_gp0_ns: 0,
+            native_rows: 0..VRAM_HEIGHT,
+            hw_base: vec![1 << 16; VRAM_WIDTH * VRAM_HEIGHT],
+            hw_vertices: Vec::with_capacity(4096),
         }
     }
 
@@ -223,6 +234,23 @@ impl Gpu {
 
         let mask = if self.set_mask_bit { 0x8000 } else { 0x0000 };
         self.vram[idx] = color | mask;
+        self.record_native(idx);
+    }
+
+    fn record_native(&mut self, idx: usize) {
+        let row = idx / VRAM_WIDTH;
+        self.native_rows.start = self.native_rows.start.min(row);
+        self.native_rows.end = self.native_rows.end.max(row + 1);
+        let next = self.hw_vertices.len() as u32 / 3 + 1;
+        self.hw_base[idx] = (next << 16) | self.vram[idx] as u32;
+    }
+
+    pub fn reset_hw_frame(&mut self) {
+        self.hw_vertices.clear();
+        self.native_rows = 0..VRAM_HEIGHT;
+        for (base, &pixel) in self.hw_base.iter_mut().zip(self.vram.iter()) {
+            *base = (1 << 16) | pixel as u32;
+        }
     }
 
     pub fn read_status(&self) -> u32 {
@@ -513,6 +541,7 @@ impl Gpu {
                     for col in 0..w {
                         let px = (x + col) & 0x3FF;
                         self.vram[py * VRAM_WIDTH + px] = color16;
+                        self.record_native(py * VRAM_WIDTH + px);
                     }
                 }
             }
@@ -1042,7 +1071,15 @@ impl Gpu {
         semi_transparent: bool,
         apply_dither: bool,
     ) {
+        // Mantém a ordem exata do PS1 (painter's order) na VRAM para evitar bugs de 2D/3D
+        // (como "Pause" atrás do personagem, máscaras de cenário e modelos piscando na troca de sala).
         if self.config.render_mode == RenderMode::Hardware {
+            // A partial PGXP match on a sprite must not distort its texture.
+            let [v0, v1, v2] = if self.config.pgxp_enabled && (v0.w == 0.0 || v1.w == 0.0 || v2.w == 0.0) {
+                [v0, v1, v2].map(|v| Vertex { fx: v.x as f32, fy: v.y as f32, w: 1.0, ..v })
+            } else {
+                [v0, v1, v2]
+            };
             self.rasterize_triangle_hardware(v0, v1, v2, textured, raw_tex, semi_transparent, apply_dither);
         } else {
             self.rasterize_triangle_software(v0, v1, v2, textured, raw_tex, semi_transparent, apply_dither);
@@ -1109,6 +1146,30 @@ impl Gpu {
         }
 
         let do_persp = self.config.perspective_correct && do_tex;
+
+        // Keep native VRAM for reads, copies and blending. Only replay opaque
+        // primitives whose texture addressing and mask rules the shader supports.
+        let enhanced = self.config.internal_res != InternalResolution::Native1x
+            && !semi_transparent && !self.check_mask_bit && !self.perf_enabled
+            && (!do_tex || (self.tex_window_mask_x == 0 && self.tex_window_mask_y == 0))
+            && self.hw_vertices.len() / 3 < 65534;
+        if enhanced {
+            let flags = do_tex as u32 | ((raw_tex as u32) << 1)
+                | ((self.texture_depth as u32) << 3)
+                | ((self.config.bilinear_filter as u32) << 5);
+            for v in [v0, v1, v2] {
+                self.hw_vertices.push(crate::gpu_hw::HwVertex {
+                    pos: [v.fx, v.fy],
+                    color: [v.r as f32 / 255.0, v.g as f32 / 255.0, v.b as f32 / 255.0],
+                    uv: [v.u as f32, v.v as f32],
+                    inv_w: if do_persp { v.w } else { 1.0 },
+                    page: [self.page_base_x as u32, self.page_base_y as u32],
+                    clut: [self.clut_x as u32, self.clut_y as u32],
+                    flags,
+                    clip: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],
+                });
+            }
+        }
 
         let start_px = min_x as f32 + 0.5;
         let start_py = min_y as f32 + 0.5;
@@ -1210,7 +1271,12 @@ impl Gpu {
                         final_col = self.blend(final_col, bg);
                     }
 
-                    self.write_vram(x as usize, y as usize, final_col | stp_bit);
+                    if enhanced {
+                        let mask = if self.set_mask_bit { 0x8000 } else { 0 };
+                        self.vram[y as usize * VRAM_WIDTH + x as usize] = final_col | stp_bit | mask;
+                    } else {
+                        self.write_vram(x as usize, y as usize, final_col | stp_bit);
+                    }
                 } else if entered {
                     break;
                 }
@@ -1580,7 +1646,7 @@ impl Gpu {
             y,
             fx,
             fy,
-            w: if w > 0.000001 { w } else { 1.0 },
+            w,
             r: color as u8,
             g: (color >> 8) as u8,
             b: (color >> 16) as u8,

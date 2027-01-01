@@ -48,6 +48,7 @@ pub struct Mdec {
     words_remaining: u32,
     param_index: usize,
 
+    blocks_ready: usize,
     in_fifo: Vec<u16>,
     pub out_fifo: Vec<u32>,
     out_read_idx: usize,
@@ -68,6 +69,7 @@ impl Mdec {
             current_command: 0,
             words_remaining: 0,
             param_index: 0,
+            blocks_ready: 0,
             in_fifo: Vec::with_capacity(2048),
             out_fifo: Vec::with_capacity(1024),
             out_read_idx: 0,
@@ -132,6 +134,7 @@ impl Mdec {
             self.output_signed = false;
             self.output_bit15 = false;
             self.in_fifo.clear();
+            self.blocks_ready = 0;
             self.out_fifo.clear();
             self.out_read_idx = 0;
         }
@@ -162,6 +165,7 @@ impl Mdec {
                     let num_words = val & 0xFFFF;
                     self.words_remaining = if num_words == 0 { 0x10000 } else { num_words };
                     self.in_fifo.clear();
+                    self.blocks_ready = 0;
                     self.out_fifo.clear();
                     self.out_read_idx = 0;
                 }
@@ -181,9 +185,8 @@ impl Mdec {
 
             match self.current_command {
                 1 => {
-                    self.in_fifo.push(val as u16);
-                    self.in_fifo.push((val >> 16) as u16);
-                    self.decode_macroblocks();
+                    self.push_code(val as u16);
+                    self.push_code((val >> 16) as u16);
                 }
                 2 => {
                     let bytes = val.to_le_bytes();
@@ -213,6 +216,26 @@ impl Mdec {
     // =========================================================================
     // Pipeline Completo: RLE -> ZigZag -> 2D IDCT -> YCrCb para RGB
     // =========================================================================
+
+    // Only decode complete blocks. Replaying the partial RLE stream after
+    // each DMA word makes the cost quadratic in the size of the macroblock.
+    fn push_code(&mut self, code: u16) {
+        let mono = matches!(self.output_depth, OutputDepth::Bpp4 | OutputDepth::Bpp8);
+        self.current_block = if mono { 4 } else { [4, 5, 0, 1, 2, 3][self.blocks_ready] };
+        if code == 0xfe00 && self.in_fifo.last().is_none_or(|&v| v == 0xfe00) {
+            return;
+        }
+        self.in_fifo.push(code);
+        if code == 0xfe00 {
+            self.blocks_ready += 1;
+            if mono || self.blocks_ready == 6 {
+                self.decode_macroblocks();
+                self.blocks_ready = 0;
+            } else {
+                self.current_block = [4, 5, 0, 1, 2, 3][self.blocks_ready];
+            }
+        }
+    }
 
     fn decode_macroblocks(&mut self) {
         let mut cursor = 0;

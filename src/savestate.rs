@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::cpu::Cpu;
 use crate::bus::Bus;
 
-const SAVE_MAGIC: &[u8; 8] = b"PSXSAVE1";
+const SAVE_MAGIC: &[u8; 8] = b"PSXSAVE2";
 
 pub fn save_state(file_path: &str, cpu: &Cpu, bus: &Bus) -> Result<(), String> {
     let mut data = Vec::with_capacity(3_800_000);
@@ -36,6 +36,55 @@ pub fn save_state(file_path: &str, cpu: &Cpu, bus: &Bus) -> Result<(), String> {
     data.extend_from_slice(&cpu.sr.to_le_bytes());
     data.extend_from_slice(&cpu.cause.to_le_bytes());
     data.extend_from_slice(&cpu.epc.to_le_bytes());
+
+    // 2b. GTE (COP2 - matrizes de câmera, projeção e vértices 3D!)
+    let gte = &cpu.gte;
+    for row in &gte.v {
+        for &c in row {
+            data.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    data.extend_from_slice(&[gte.rgb.0, gte.rgb.1, gte.rgb.2, gte.rgb.3]);
+    data.extend_from_slice(&gte.otz.to_le_bytes());
+    for &c in &gte.ir {
+        data.extend_from_slice(&c.to_le_bytes());
+    }
+    for pair in &gte.sxy {
+        data.extend_from_slice(&pair[0].to_le_bytes());
+        data.extend_from_slice(&pair[1].to_le_bytes());
+    }
+    for &c in &gte.sz {
+        data.extend_from_slice(&c.to_le_bytes());
+    }
+    for &(r, g, b, c) in &gte.rgb_fifo {
+        data.extend_from_slice(&[r, g, b, c]);
+    }
+    data.extend_from_slice(&gte.reg_23.to_le_bytes());
+    for &m in &gte.mac {
+        data.extend_from_slice(&m.to_le_bytes());
+    }
+    data.extend_from_slice(&gte.lzcs.to_le_bytes());
+    data.push(gte.lzcr);
+    for row in &gte.r {
+        for &c in row { data.extend_from_slice(&c.to_le_bytes()); }
+    }
+    for &t in &gte.tr { data.extend_from_slice(&t.to_le_bytes()); }
+    for row in &gte.l {
+        for &c in row { data.extend_from_slice(&c.to_le_bytes()); }
+    }
+    for &b in &gte.bk { data.extend_from_slice(&b.to_le_bytes()); }
+    for row in &gte.c {
+        for &c in row { data.extend_from_slice(&c.to_le_bytes()); }
+    }
+    for &f in &gte.fc { data.extend_from_slice(&f.to_le_bytes()); }
+    data.extend_from_slice(&gte.ofx.to_le_bytes());
+    data.extend_from_slice(&gte.ofy.to_le_bytes());
+    data.extend_from_slice(&gte.h.to_le_bytes());
+    data.extend_from_slice(&gte.dqa.to_le_bytes());
+    data.extend_from_slice(&gte.dqb.to_le_bytes());
+    data.extend_from_slice(&gte.zsf3.to_le_bytes());
+    data.extend_from_slice(&gte.zsf4.to_le_bytes());
+    data.extend_from_slice(&gte.flags.to_le_bytes());
 
     // 3. RAM (2MB) e Scratchpad (1KB)
     data.extend_from_slice(&bus.ram[..]);
@@ -64,6 +113,15 @@ pub fn save_state(file_path: &str, cpu: &Cpu, bus: &Bus) -> Result<(), String> {
     data.extend_from_slice(&(bus.gpu.display_vram_x as u32).to_le_bytes());
     data.extend_from_slice(&(bus.gpu.display_vram_y as u32).to_le_bytes());
     data.push(if bus.gpu.display_depth_24 { 1 } else { 0 });
+    data.push(bus.gpu.tex_window_mask_x);
+    data.push(bus.gpu.tex_window_mask_y);
+    data.push(bus.gpu.tex_window_offset_x);
+    data.push(bus.gpu.tex_window_offset_y);
+    data.push(if bus.gpu.set_mask_bit { 1 } else { 0 });
+    data.push(if bus.gpu.check_mask_bit { 1 } else { 0 });
+    data.push(if bus.gpu.display_disabled { 1 } else { 0 });
+    data.push(if bus.gpu.interlace { 1 } else { 0 });
+    data.push(if bus.gpu.field { 1 } else { 0 });
 
     // 5. SPU (RAM 512KB) e Registradores
     for word in bus.spu.ram.iter() {
@@ -158,6 +216,54 @@ pub fn load_state(file_path: &str, cpu: &mut Cpu, bus: &mut Bus) -> Result<(), S
     cpu.cause = read_u32(&mut pos);
     cpu.epc = read_u32(&mut pos);
 
+    // 2b. GTE (COP2)
+    let read_i16 = |p: &mut usize, d: &[u8]| -> i16 {
+        let v = i16::from_le_bytes(d[*p..*p + 2].try_into().unwrap());
+        *p += 2;
+        v
+    };
+    {
+        let gte = &mut cpu.gte;
+        for row in &mut gte.v {
+            for c in row.iter_mut() { *c = read_i16(&mut pos, &data); }
+        }
+        gte.rgb = (data[pos], data[pos + 1], data[pos + 2], data[pos + 3]); pos += 4;
+        gte.otz = read_u16(&mut pos);
+        for c in &mut gte.ir { *c = read_i16(&mut pos, &data); }
+        for pair in &mut gte.sxy {
+            pair[0] = read_i16(&mut pos, &data);
+            pair[1] = read_i16(&mut pos, &data);
+        }
+        for c in &mut gte.sz { *c = read_u16(&mut pos); }
+        for slot in &mut gte.rgb_fifo {
+            *slot = (data[pos], data[pos + 1], data[pos + 2], data[pos + 3]); pos += 4;
+        }
+        gte.reg_23 = read_u32(&mut pos);
+        for m in &mut gte.mac { *m = read_i32(&mut pos); }
+        gte.lzcs = read_u32(&mut pos);
+        gte.lzcr = data[pos]; pos += 1;
+        for row in &mut gte.r {
+            for c in row.iter_mut() { *c = read_i16(&mut pos, &data); }
+        }
+        for t in &mut gte.tr { *t = read_i32(&mut pos); }
+        for row in &mut gte.l {
+            for c in row.iter_mut() { *c = read_i16(&mut pos, &data); }
+        }
+        for b in &mut gte.bk { *b = read_i32(&mut pos); }
+        for row in &mut gte.c {
+            for c in row.iter_mut() { *c = read_i16(&mut pos, &data); }
+        }
+        for f in &mut gte.fc { *f = read_i32(&mut pos); }
+        gte.ofx = read_i32(&mut pos);
+        gte.ofy = read_i32(&mut pos);
+        gte.h = read_u16(&mut pos);
+        gte.dqa = read_i16(&mut pos, &data);
+        gte.dqb = read_i32(&mut pos);
+        gte.zsf3 = read_i16(&mut pos, &data);
+        gte.zsf4 = read_i16(&mut pos, &data);
+        gte.flags = read_u32(&mut pos);
+    }
+
     // 3. RAM e Scratchpad
     bus.ram.copy_from_slice(&data[pos..pos + crate::bus::RAM_SIZE]);
     pos += crate::bus::RAM_SIZE;
@@ -187,6 +293,17 @@ pub fn load_state(file_path: &str, cpu: &mut Cpu, bus: &mut Bus) -> Result<(), S
     bus.gpu.display_vram_x = read_u32(&mut pos) as usize;
     bus.gpu.display_vram_y = read_u32(&mut pos) as usize;
     bus.gpu.display_depth_24 = data[pos] != 0; pos += 1;
+    bus.gpu.tex_window_mask_x = data[pos]; pos += 1;
+    bus.gpu.tex_window_mask_y = data[pos]; pos += 1;
+    bus.gpu.tex_window_offset_x = data[pos]; pos += 1;
+    bus.gpu.tex_window_offset_y = data[pos]; pos += 1;
+    bus.gpu.set_mask_bit = data[pos] != 0; pos += 1;
+    bus.gpu.check_mask_bit = data[pos] != 0; pos += 1;
+    bus.gpu.display_disabled = data[pos] != 0; pos += 1;
+    bus.gpu.interlace = data[pos] != 0; pos += 1;
+    bus.gpu.field = data[pos] != 0; pos += 1;
+    bus.gpu.reset_hw_frame();
+    crate::pgxp::clear_pgxp_cache();
 
     // 5. SPU
     for word in bus.spu.ram.iter_mut() {

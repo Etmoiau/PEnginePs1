@@ -566,7 +566,10 @@ pub struct EmulatorSettings {
     pub welcome_completed: bool,
     pub display_mode: DisplayMode,
     pub aspect_mode: AspectMode,
-    pub internal_res: crate::gpu::InternalResolution,
+    pub graphics: crate::gpu::GpuConfig,
+    pub clock: u8,
+    pub rumble: u8,
+    pub analog: bool,
     pub save_slot: usize,
     pub audio_vol: u32,
 }
@@ -578,7 +581,10 @@ impl Default for EmulatorSettings {
             welcome_completed: false,
             display_mode: DisplayMode::Windowed,
             aspect_mode: AspectMode::Classic4x3,
-            internal_res: crate::gpu::InternalResolution::Native1x,
+            graphics: Default::default(),
+            clock: 0,
+            rumble: 0,
+            analog: false,
             save_slot: 0,
             audio_vol: 80,
         }
@@ -603,12 +609,26 @@ impl EmulatorSettings {
                 };
                 let save_slot = (bytes[4] as usize) % 5;
                 let audio_vol = (bytes[5] as u32).min(100);
+                let mut graphics = crate::gpu::GpuConfig::default();
+                if bytes.len() >= 13 {
+                    use crate::gpu::{InternalResolution::*, ShaderEffect::*, RenderMode};
+                    graphics.internal_res = match bytes[6] { 1 => Native1x, 2 => Hd2x, 6 => Ultra6x, _ => FullHd4x };
+                    graphics.aa_mode = bytes[7].min(2);
+                    graphics.pgxp_enabled = bytes[8] & 1 != 0;
+                    graphics.perspective_correct = bytes[8] & 2 != 0;
+                    graphics.bilinear_filter = bytes[8] & 4 != 0;
+                    graphics.render_mode = if bytes[8] & 8 != 0 { RenderMode::Software } else { RenderMode::Hardware };
+                    graphics.shader = match bytes[9] { 1 => Bilinear, 2 => CrtScanlines, 3 => BilinearCrt, 4 => RfNoise, _ => None };
+                }
                 return Self {
                     language,
                     welcome_completed,
                     display_mode,
                     aspect_mode,
-                    internal_res: crate::gpu::InternalResolution::Native1x,
+                    graphics,
+                    clock: bytes.get(10).copied().unwrap_or(0).min(2),
+                    rumble: bytes.get(11).copied().unwrap_or(0).min(2),
+                    analog: bytes.get(12) == Some(&1),
                     save_slot,
                     audio_vol,
                 };
@@ -625,6 +645,14 @@ impl EmulatorSettings {
             self.aspect_mode as u8,
             self.save_slot as u8,
             self.audio_vol as u8,
+            self.graphics.internal_res as u8,
+            self.graphics.aa_mode,
+            self.graphics.pgxp_enabled as u8
+                | ((self.graphics.perspective_correct as u8) << 1)
+                | ((self.graphics.bilinear_filter as u8) << 2)
+                | (((self.graphics.render_mode == crate::gpu::RenderMode::Software) as u8) << 3),
+            self.graphics.shader as u8,
+            self.clock, self.rumble, self.analog as u8,
         ];
         let _ = std::fs::write(".emulator_settings.bin", bytes);
     }
@@ -1470,167 +1498,109 @@ pub fn render_arcade_hub_frame(
 // ============================================================================
 // MODAL DE CONFIGURAÇÕES AVANÇADAS (MENU POR ABAS - F3 / START NO HUB)
 // ============================================================================
-pub fn render_advanced_settings_menu(
-    buffer: &mut [u32],
-    active_tab: usize,
-    row_cursor: usize,
-    gamepad_connected: bool,
-    config: &crate::gpu::GpuConfig,
-    display_mode: DisplayMode,
-    aspect_mode: AspectMode,
-    save_slot: usize,
-    audio_vol: u32,
-    cpu_clock_mode: u8,
-    rumble_strength: u8,
-) {
-    for px in buffer.iter_mut() {
-        let p = *px;
-        let r = (((p >> 16) & 0xFF) * 2) / 10;
-        let g = (((p >> 8) & 0xFF) * 2) / 10;
-        let b = ((p & 0xFF) * 2) / 10;
-        *px = (r << 16) | (g << 8) | b;
-    }
+type MenuRow = (&'static str, String, &'static str);
 
-    let mw = 420;
-    let mh = 236;
-    let mx = (CANVAS_WIDTH - mw) / 2;
-    let my = (CANVAS_HEIGHT - mh) / 2;
-
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx - 1, my - 1, mw + 2, mh + 2, 0x00E5FF);
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, my, mw, mh, 0x0B0F19);
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, my, mw, 26, 0x131A29);
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, my + 26, mw, 1, 0x1E2B42);
-
-    let tabs = ["1.VIDEO", "2.AUDIO", "3.SISTEMA", "4.CONTROLE"];
-    let tab_w = mw / tabs.len();
-
-    for (t_idx, &t_name) in tabs.iter().enumerate() {
-        let tx = mx + t_idx * tab_w;
-        let is_tab_sel = t_idx == active_tab;
-
-        if is_tab_sel {
-            draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, tx, my + 1, tab_w, 25, 0x1D2A42);
-            draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, tx, my + 24, tab_w, 2, 0x00E5FF);
-        }
-        let tc = if is_tab_sel { 0x00E5FF } else { 0x607D8B };
-        draw_text_centered(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, tx, tab_w, my + 10, t_name, tc);
-    }
-
-    let items: Vec<(&str, String)> = match active_tab {
-        0 => vec![
-            ("MODO DE TELA", match display_mode {
-                DisplayMode::Windowed => "< JANELA (1024x576) >".into(),
-                DisplayMode::Borderless => "< SEM BORDAS >".into(),
-                DisplayMode::Fullscreen => "< TELA CHEIA >".into(),
-            }),
-            ("FORMATO DE TELA", match aspect_mode {
-                AspectMode::Classic4x3 => "< 4:3 ORIGINAL (BORDAS) >".into(),
-                AspectMode::WidescreenHack => "< 16:9 HACK (FOV 3D REAL) >".into(),
-                AspectMode::WidescreenStretch => "< 16:9 ESTICADO (FULL) >".into(),
-            }),
-            ("RESOLUCAO INTERNA", match config.internal_res {
-                crate::gpu::InternalResolution::Native1x => "< 1x NATIVA (240p) >".into(),
-                crate::gpu::InternalResolution::Hd2x => "< 2x HD (480p) >".into(),
-                crate::gpu::InternalResolution::FullHd4x => "< 4x FULL HD (960p) >".into(),
-            }),
-            ("PRECISAO PGXP (SUBPIXEL)", if config.pgxp_enabled { "< ATIVADO (ANTI-TREMOR) >".into() } else { "< DESATIVADO >".into() }),
-            ("TEXTURA PERSPECTIVA", if config.perspective_correct { "< ATIVADO (SEM DISTORCAO) >".into() } else { "< DESATIVADO >".into() }),
-            ("SUAVIZACAO TEXTURA", if config.bilinear_filter { "< BILINEAR SUAVE >".into() } else { "< NITIDO (ORIGINAL) >".into() }),
-            ("EFEITO DE TELA (CRT)", match config.shader {
-                crate::gpu::ShaderEffect::None => "< DESATIVADO (HD LIMPO) >".into(),
-                crate::gpu::ShaderEffect::Bilinear => "< BILINEAR >".into(),
-                crate::gpu::ShaderEffect::CrtScanlines => "< CRT SCANLINES >".into(),
-                crate::gpu::ShaderEffect::BilinearCrt => "< BILINEAR + CRT >".into(),
-                crate::gpu::ShaderEffect::RfNoise => "< TV ANTIGA RF (CHIADO) >".into(),
-            }),
-        ],
-        1 => vec![
-            ("VOLUME GERAL", format!("< {}% >", audio_vol)),
-            ("INTERPOLACAO SPU", "< GAUSSIANA (PS1) >".into()),
-            ("REVERB DSP SPU", "< ATIVADO (ECO 3D) >".into()),
-            ("AMPLIFICACAO SPU", "< NORMAL (1.0x) >".into()),
-        ],
-        2 => vec![
-            ("RENDERIZADOR", match config.render_mode {
-                crate::gpu::RenderMode::Hardware => "< HARDWARE (GPU HD) >".into(),
-                crate::gpu::RenderMode::Software => "< SOFTWARE (PS1) >".into(),
-            }),
-            ("OVERCLOCK CPU PS1", match cpu_clock_mode {
-                0 => "< PADRAO (33.8 MHz) >".into(),
-                1 => "< 1.5x (50.8 MHz) >".into(),
-                _ => "< 2.0x (67.7 MHz) >".into(),
-            }),
-            ("SLOT SALVAMENTO", format!("< SLOT {} >", save_slot + 1)),
-            ("ABRIR PASTA DE JOGOS", "< PRESSIONE A / ENTER >".into()),
-            ("ABRIR PASTA DA BIOS", "< PRESSIONE A / ENTER >".into()),
-        ],
-        3 => vec![
-            ("DISPOSITIVO ATIVO", if gamepad_connected { "XBOX PAD (XINPUT)".into() } else { "TECLADO USB".into() }),
-            ("TIPO DE CONTROLE", "< DUALSHOCK ANALOGICO >".into()),
-            ("VIBRACAO (RUMBLE)", match rumble_strength {
-                0 => "< FORTE (DUPLO MOTOR) >".into(),
-                1 => "< SUAVE >".into(),
-                _ => "< DESATIVADA >".into(),
-            }),
-            ("DEADZONE ANALOGICO", "< 8000 (PADRAO) >".into()),
-        ],
-        _ => vec![],
-    };
-
-    let start_y = my + 34;
-    for (i, (label, val)) in items.iter().enumerate() {
-        let iy = start_y + i * 25;
-        let is_sel = i == row_cursor;
-
-        if is_sel {
-            draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx + 10, iy - 3, mw - 20, 20, 0x16243D);
-            draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx + 10, iy - 3, 3, 20, 0x00E5FF);
-        }
-
-        let l_color = if is_sel { 0xFFFFFF } else { 0x90A4AE };
-        let v_color = if is_sel { 0x00E5FF } else { 0xCFD8DC };
-
-        draw_text(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, label, mx + 20, iy + 2, l_color);
-        let val_x = mx + mw - 20 - (val.len() * 6);
-        draw_text(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, val, val_x, iy + 2, v_color);
-    }
-
-    let foot_y = my + mh - 18;
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, foot_y - 5, mw, 1, 0x1A253A);
-
-    if gamepad_connected {
-        draw_centered_badge_row(
-            buffer,
-            CANVAS_WIDTH,
-            CANVAS_HEIGHT,
-            mx,
-            mw,
-            foot_y,
-            18,
-            &[
-                ("LB/RB", 0x37474F, 0xFFFFFF, "ABAS"),
-                ("< >", 0x37474F, 0xFFFFFF, "AJUSTAR"),
-                ("A", 0x2E7D32, 0xFFFFFF, "ALTERAR"),
-                ("B", 0xC62828, 0xFFFFFF, "FECHAR"),
-            ],
-        );
-    } else {
-        draw_text_centered(
-            buffer,
-            CANVAS_WIDTH,
-            CANVAS_HEIGHT,
-            mx,
-            mw,
-            foot_y + 2,
-            "1-4: ABAS   CIMA/BAIXO: ITENS   < >/ENTER: ALTERAR   ESC: FECHAR",
-            0x78909C,
-        );
-    }
+fn video_rows(c: &crate::gpu::GpuConfig, display: DisplayMode, aspect: AspectMode) -> Vec<MenuRow> {
+    use crate::gpu::{InternalResolution::*, RenderMode, ShaderEffect::*};
+    let toggle = |on| if on { "LIGADO".into() } else { "DESLIGADO".into() };
+    let hw = c.render_mode == RenderMode::Hardware;
+    vec![
+        ("Modo de tela", ["Janela", "Sem bordas", "Tela cheia"][display as usize].into(), "F11 alterna entre janela e tela cheia."),
+        ("Formato", ["4:3 original", "16:9 ampliado", "16:9 esticado"][aspect as usize].into(), "Use 4:3 para manter as proporcoes originais."),
+        ("Resolucao interna", if hw { match c.internal_res {
+            Native1x => "1x  Original", Hd2x => "2x  Leve", FullHd4x => "4x  Equilibrado", Ultra6x => "6x  Alta qualidade",
+        }} else { "1x  Software" }.into(), if hw { "Mais detalhe em 3D. Para ganhar desempenho, use 2x." } else { "Ative Hardware na aba Sistema para usar resolucao maior." }),
+        ("Suavizar bordas", ["Desligado", "Leve  FXAA", "Maximo  SSAA + FXAA"][c.aa_mode as usize].into(), "Reduz o serrilhado. O modo leve usa menos GPU."),
+        ("Reduzir tremida (PGXP)", toggle(hw && c.pgxp_enabled), if hw { "Estabiliza os modelos 3D em movimento." } else { "Requer Hardware na aba Sistema." }),
+        ("Corrigir perspectiva", toggle(hw && c.pgxp_enabled && c.perspective_correct), "Diminui a distorcao das texturas 3D. Usa PGXP."),
+        ("Filtro de textura", if hw && c.bilinear_filter { "Suave" } else { "Original" }.into(), "Suave reduz os pixels visiveis nas texturas 3D."),
+        ("Efeito de tela", match c.shader {
+            None => "Sem efeito", Bilinear => "Suave", CrtScanlines => "TV de tubo",
+            BilinearCrt => "TV de tubo suave", RfNoise => "TV com chiado",
+        }.into(), "Aplica um efeito sobre a imagem final."),
+    ]
 }
 
-// ============================================================================
-// MODAL DE DETALHES DO JOGO (X NO CARROSSEL / DETALHES)
-// ============================================================================
+fn draw_options(buf: &mut [u32], heading: &str, tabs: &[&str], tab: usize, row: usize,
+                pad: bool, items: &[MenuRow], message: &str) {
+    const W: usize = CANVAS_WIDTH;
+    const H: usize = CANVAS_HEIGHT;
+    const ACCENT: u32 = 0x58E6CF;
+    buf.fill(0x09111F);
+    draw_rect(buf, W,H, 16,12, 3,10, ACCENT);
+    draw_text(buf,W,H,heading,25,14,0xF4F8FF);
+    let index = format!("{} / {}", row+1, items.len());
+    draw_text(buf,W,H,&index,496-index.len()*6,14,0xAFC1DA);
+    let width = 480 / tabs.len();
+    for (i, name) in tabs.iter().enumerate() {
+        let x = 16 + i * width;
+        let active = i == tab;
+        draw_rect(buf,W,H,x,31,width-2,21,if active {0x203C4D} else {0x111E30});
+        if active { draw_rect(buf,W,H,x,50,width-2,2,ACCENT); }
+        draw_text_centered(buf,W,H,x,width,38,name,if active {ACCENT} else {0xBBCCE0});
+    }
+    for (i, (label, value, _)) in items.iter().enumerate() {
+        let y = 59 + i*21;
+        let selected = i == row;
+        draw_rect(buf,W,H,16,y,480,20,if selected {0x20506A} else if i%2==0 {0x132237} else {0x101D30});
+        if selected { draw_rect(buf,W,H,16,y,3,20,ACCENT); }
+        draw_text(buf,W,H,label,29,y+6,if selected {0xFFFFFF} else {0xCFDDED});
+        draw_text(buf,W,H,value,478-value.len()*6,y+6,if selected {ACCENT} else {0xA9C4DA});
+    }
+    draw_rect(buf,W,H,16,232,480,22,0x14283B);
+    draw_text(buf,W,H,if message.is_empty() {items[row].2} else {message},26,239,ACCENT);
+    let keys = if pad { "LB/RB  Abas     Cima/Baixo  Item     < >  Ajustar     A  OK     B  Voltar" }
+               else { "Tab  Abas    Cima/Baixo  Item    < >  Ajustar    Enter  OK    Esc  Voltar" };
+    draw_text_centered(buf,W,H,0,W,267,keys,0xC9D8EC);
+}
+
+fn volume_rows(volume: u32) -> Vec<MenuRow> {
+    vec![("Volume", format!("{}%",volume), "Ajuste em passos de 10%. Use 0% para silenciar.")]
+}
+
+pub fn render_advanced_settings_menu(
+    buffer: &mut [u32], tab: usize, row: usize, pad: bool, config: &crate::gpu::GpuConfig,
+    display: DisplayMode, aspect: AspectMode, slot: usize, volume: u32, clock: u8, rumble: u8, analog: bool,
+) {
+    let items = match tab {
+        0 => video_rows(config,display,aspect),
+        1 => volume_rows(volume),
+        2 => vec![
+            ("Renderizador", if config.render_mode == crate::gpu::RenderMode::Hardware { "Hardware" } else { "Software" }.into(), "Hardware permite alta resolucao e estabilizacao 3D."),
+            ("Velocidade da CPU do PS1", ["Original","1.5x","2x"][clock as usize].into(), "Use Original para reduzir a carga do computador."),
+            ("Espaco de salvamento", format!("{}",slot+1), "Cada jogo tem cinco espacos independentes."),
+            ("Pasta de jogos", "Abrir".into(), "Confirme para abrir a pasta de jogos no Windows."),
+            ("Pasta da BIOS", "Abrir".into(), "Confirme para abrir a pasta da BIOS no Windows."),
+        ],
+        _ => vec![
+            ("Tipo de controle", if analog {"Analogico"} else {"Digital"}.into(), "Use Digital para jogos sem suporte ao DualShock."),
+            ("Vibracao", ["Forte","Suave","Desligada"][rumble as usize].into(), "Ajusta os motores do controle em jogos compativeis."),
+        ],
+    };
+    draw_options(buffer,"CONFIGURACOES", &["VIDEO","AUDIO","SISTEMA","CONTROLE"],tab,row,pad,&items,"");
+}
+
+pub fn render_in_game_menu(
+    buffer: &mut [u32], title: &str, saved: bool, tab: usize, row: usize,
+    pad: bool, config: &crate::gpu::GpuConfig, display: DisplayMode, aspect: AspectMode,
+    slot: usize, volume: u32, message: &str,
+) {
+    let items = match tab {
+        0 => vec![
+            ("Continuar", "Voltar ao jogo".into(), "Retome a partida. Esc ou B tambem fecha a pausa."),
+            ("Salvar partida", format!("Espaco {}",slot+1), if saved { "Confirme duas vezes para substituir este salvamento." } else { "Salva o momento atual neste espaco." }),
+            ("Carregar partida", if saved {"Disponivel"} else {"Vazio"}.into(), "Restaura o jogo a partir do espaco selecionado."),
+            ("Espaco de salvamento", format!("< {} de 5 >",slot+1), "Use esquerda ou direita para mudar o espaco."),
+            ("Reiniciar jogo", "".into(), "Reinicia o jogo. O progresso nao salvo sera perdido."),
+            ("Voltar a biblioteca", "".into(), "Encerra o jogo. Salve antes de sair."),
+        ],
+        1 => video_rows(config,display,aspect),
+        _ => volume_rows(volume),
+    };
+    let heading = format!("PAUSA   /   {}", title.chars().take(58).collect::<String>());
+    draw_options(buffer,&heading,&["PARTIDA","VIDEO","AUDIO"],tab,row,pad,&items,message);
+}
+
 pub fn render_game_detail_card(
     buffer: &mut [u32],
     rom: &RomEntry,
@@ -1735,165 +1705,6 @@ pub fn render_game_detail_card(
             mw,
             hint_y + 2,
             "< >: ESCOLHER   ENTER: CONFIRMAR   ESC: FECHAR",
-            0x78909C,
-        );
-    }
-}
-
-// ============================================================================
-// MENU IN-GAME SUSPENSO (ABERTO AO SEGURAR START NO JOGO)
-// ============================================================================
-pub fn render_in_game_menu(
-    buffer: &mut [u32],
-    game_title: &str,
-    has_save: bool,
-    active_tab: usize,
-    row_cursor: usize,
-    gamepad_connected: bool,
-    config: &crate::gpu::GpuConfig,
-    display_mode: DisplayMode,
-    aspect_mode: AspectMode,
-    save_slot: usize,
-    audio_vol: u32,
-) {
-    for px in buffer.iter_mut() {
-        let p = *px;
-        let r = (((p >> 16) & 0xFF) * 2) / 10;
-        let g = (((p >> 8) & 0xFF) * 2) / 10;
-        let b = ((p & 0xFF) * 2) / 10;
-        *px = (r << 16) | (g << 8) | b;
-    }
-
-    let mw = 420;
-    let mh = 236;
-    let mx = (CANVAS_WIDTH - mw) / 2;
-    let my = (CANVAS_HEIGHT - mh) / 2;
-
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx - 1, my - 1, mw + 2, mh + 2, 0x00E5FF);
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, my, mw, mh, 0x0B0F19);
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, my, mw, 26, 0x131A29);
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, my + 26, mw, 1, 0x1E2B42);
-
-    let tabs = ["1.PARTIDA", "2.VIDEO", "3.AUDIO"];
-    let tab_w = mw / tabs.len();
-
-    for (t_idx, &t_name) in tabs.iter().enumerate() {
-        let tx = mx + t_idx * tab_w;
-        let is_tab_sel = t_idx == active_tab;
-
-        if is_tab_sel {
-            draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, tx, my + 1, tab_w, 25, 0x1D2A42);
-            draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, tx, my + 24, tab_w, 2, 0x00E5FF);
-        }
-        let tc = if is_tab_sel { 0x00E5FF } else { 0x607D8B };
-        draw_text_centered(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, tx, tab_w, my + 10, t_name, tc);
-    }
-
-    let title_clean = if game_title.len() > 38 { &game_title[..38] } else { game_title };
-    draw_text_centered(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, mw, my + 30, title_clean, 0x00E5FF);
-
-    let items: Vec<(&str, String)> = match active_tab {
-        0 => vec![
-            ("CONTINUAR JOGANDO", "".into()),
-            (match save_slot {
-                0 => "SALVAR ESTADO [SLOT 1]",
-                1 => "SALVAR ESTADO [SLOT 2]",
-                2 => "SALVAR ESTADO [SLOT 3]",
-                3 => "SALVAR ESTADO [SLOT 4]",
-                _ => "SALVAR ESTADO [SLOT 5]",
-            }, "[F2]".into()),
-            (match save_slot {
-                0 => "CARREGAR ESTADO [SLOT 1]",
-                1 => "CARREGAR ESTADO [SLOT 2]",
-                2 => "CARREGAR ESTADO [SLOT 3]",
-                3 => "CARREGAR ESTADO [SLOT 4]",
-                _ => "CARREGAR ESTADO [SLOT 5]",
-            }, if has_save { "< PRONTO > [F4]".into() } else { "< VAZIO >".into() }),
-            ("TROCAR SLOT ATIVO", format!("< SLOT {} >", save_slot + 1)),
-            ("REINICIAR CONSOLE", "< RESET >".into()),
-            ("SAIR PARA O HUB ARCADE", "".into()),
-        ],
-        1 => vec![
-            ("MODO DE TELA", match display_mode {
-                DisplayMode::Windowed => "< JANELA (1024x576) >".into(),
-                DisplayMode::Borderless => "< SEM BORDAS >".into(),
-                DisplayMode::Fullscreen => "< TELA CHEIA >".into(),
-            }),
-            ("FORMATO DE TELA", match aspect_mode {
-                AspectMode::Classic4x3 => "< 4:3 ORIGINAL (BORDAS) >".into(),
-                AspectMode::WidescreenHack => "< 16:9 HACK (FOV 3D REAL) >".into(),
-                AspectMode::WidescreenStretch => "< 16:9 ESTICADO (FULL) >".into(),
-            }),
-            ("RESOLUCAO INTERNA", match config.internal_res {
-                crate::gpu::InternalResolution::Native1x => "< 1x NATIVA (240p) >".into(),
-                crate::gpu::InternalResolution::Hd2x => "< 2x HD (480p) >".into(),
-                crate::gpu::InternalResolution::FullHd4x => "< 4x FULL HD (960p) >".into(),
-            }),
-            ("PRECISAO PGXP (SUBPIXEL)", if config.pgxp_enabled { "< ATIVADO >".into() } else { "< DESATIVADO >".into() }),
-            ("SUAVIZACAO TEXTURA", if config.bilinear_filter { "< BILINEAR >".into() } else { "< NITIDO >".into() }),
-            ("EFEITO DE TELA (CRT)", match config.shader {
-                crate::gpu::ShaderEffect::None => "< DESATIVADO >".into(),
-                crate::gpu::ShaderEffect::Bilinear => "< BILINEAR >".into(),
-                crate::gpu::ShaderEffect::CrtScanlines => "< CRT SCANLINES >".into(),
-                crate::gpu::ShaderEffect::BilinearCrt => "< BILINEAR + CRT >".into(),
-                crate::gpu::ShaderEffect::RfNoise => "< TV ANTIGA RF >".into(),
-            }),
-        ],
-        2 => vec![
-            ("VOLUME GERAL", format!("< {}% >", audio_vol)),
-            ("REVERB DSP SPU", "< ATIVADO >".into()),
-        ],
-        _ => vec![],
-    };
-
-    let start_y = my + 46;
-    for (i, (label, val)) in items.iter().enumerate() {
-        let iy = start_y + i * 25;
-        let is_sel = i == row_cursor;
-
-        if is_sel {
-            draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx + 10, iy - 3, mw - 20, 20, 0x16243D);
-            draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx + 10, iy - 3, 3, 20, 0x00E5FF);
-        }
-
-        let l_color = if is_sel { 0xFFFFFF } else { 0x90A4AE };
-        let v_color = if is_sel { 0x00E5FF } else { 0xCFD8DC };
-
-        draw_text(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, label, mx + 20, iy + 2, l_color);
-        if !val.is_empty() {
-            let val_x = mx + mw - 20 - (val.len() * 6);
-            draw_text(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, &val, val_x, iy + 2, v_color);
-        }
-    }
-
-    let foot_y = my + mh - 18;
-    draw_rect(buffer, CANVAS_WIDTH, CANVAS_HEIGHT, mx, foot_y - 5, mw, 1, 0x1A253A);
-
-    if gamepad_connected {
-        draw_centered_badge_row(
-            buffer,
-            CANVAS_WIDTH,
-            CANVAS_HEIGHT,
-            mx,
-            mw,
-            foot_y,
-            18,
-            &[
-                ("LB/RB", 0x37474F, 0xFFFFFF, "ABAS"),
-                ("< >", 0x37474F, 0xFFFFFF, "AJUSTAR"),
-                ("A", 0x2E7D32, 0xFFFFFF, "CONFIRMAR"),
-                ("B", 0xC62828, 0xFFFFFF, "VOLTAR"),
-            ],
-        );
-    } else {
-        draw_text_centered(
-            buffer,
-            CANVAS_WIDTH,
-            CANVAS_HEIGHT,
-            mx,
-            mw,
-            foot_y + 2,
-            "1-3: ABAS   CIMA/BAIXO: ITENS   ENTER: CONFIRMAR   ESC: VOLTAR",
             0x78909C,
         );
     }

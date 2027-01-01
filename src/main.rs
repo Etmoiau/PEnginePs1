@@ -13,6 +13,7 @@ mod disc;
 mod dma;
 mod exe;
 mod gpu;
+mod gpu_hw;
 mod gte;
 mod instruction;
 mod interrupt;
@@ -233,8 +234,10 @@ mod win_platform {
     }
 
     const NUM_AUDIO_BUFFERS: usize = 8;
-    const BUFFER_SAMPLES: usize = 2048; // 1024 frames estéreo (~23.2ms por bloco, zero engasgos)
+    const BUFFER_SAMPLES: usize = 2048; // 1024 frames estéreo (~23.2ms por bloco)
     const WHDR_DONE: u32 = 0x0000_0001;
+    const TARGET_BUFFERED_SAMPLES: f64 = 6144.0; // ~70ms total (estável e baixa latência)
+    const MAX_PENDING_SAMPLES: usize = 24576; // teto seguro para evitar latência excessiva
 
     pub struct WinAudioPlayer {
         hwo: *mut c_void,
@@ -244,6 +247,10 @@ mod win_platform {
         pending_queue: std::collections::VecDeque<i16>,
         last_l: i16,
         last_r: i16,
+        prev_in_l: i16,
+        prev_in_r: i16,
+        resample_phase: f64,
+        smooth_ratio: f64,
         started: bool,
     }
 
@@ -299,11 +306,27 @@ mod win_platform {
                 buffers,
                 headers,
                 cur_buf: 0,
-                pending_queue: std::collections::VecDeque::with_capacity(16384),
+                pending_queue: std::collections::VecDeque::with_capacity(MAX_PENDING_SAMPLES),
                 last_l: 0,
                 last_r: 0,
+                prev_in_l: 0,
+                prev_in_r: 0,
+                resample_phase: 0.0,
+                smooth_ratio: 1.0,
                 started: false,
             })
+        }
+
+        /// Limpa a fila pendente ao pausar/trocar de jogo ou mutar para evitar estalos na retomada
+        pub fn reset(&mut self) {
+            self.pending_queue.clear();
+            self.resample_phase = 0.0;
+            self.smooth_ratio = 1.0;
+            self.prev_in_l = 0;
+            self.prev_in_r = 0;
+            self.last_l = 0;
+            self.last_r = 0;
+            self.started = false;
         }
 
         /// Retorna quantos blocos ainda estão tocando na placa de som
@@ -316,47 +339,61 @@ mod win_platform {
 
         pub fn submit_samples(&mut self, samples: &[i16]) {
             let num_frames = samples.len() / 2;
-            if num_frames < 2 {
+            if num_frames == 0 {
                 return;
             }
 
-            // Conta amostras totais (na fila em RAM + nos buffers ativos do Windows)
+            // Controle proporcional suave (P + filtro EMA) para compensar deriva de clock sem saltos audíveis
             let active_hw_samples = self.queued_blocks() * BUFFER_SAMPLES;
-            let total_buffered = self.pending_queue.len() + active_hw_samples;
+            let total_buffered = (self.pending_queue.len() + active_hw_samples) as f64;
+            let error = (total_buffered - TARGET_BUFFERED_SAMPLES) / TARGET_BUFFERED_SAMPLES;
+            let target_ratio = (1.0 + error * 0.012).clamp(0.988, 1.012);
+            self.smooth_ratio += (target_ratio - self.smooth_ratio) * 0.08;
 
-            // Ajuste suave de pitch (apenas +/- 0.4%) para nunca dar artefato audível
-            let ratio_fp: usize = if total_buffered < 4096 {
-                996 // Precisa de um pouquinho mais de amostras
-            } else if total_buffered > 8192 {
-                1004 // Buffer cheio demais, consome levemente mais rápido
-            } else {
-                1000
-            };
+            // Resampler linear contínuo entre frames: preserva fase fracionária e amostra anterior
+            let step = self.smooth_ratio;
+            let mut pos = self.resample_phase;
+            let max_pos = num_frames as f64;
 
-            let out_frames = (num_frames * 1000) / ratio_fp;
-            if self.pending_queue.len() < 12288 {
-                for i in 0..out_frames {
-                    let pos_fp = (i * ratio_fp * 256) / 1000;
-                    let idx0 = (pos_fp >> 8).min(num_frames - 1);
-                    let idx1 = (idx0 + 1).min(num_frames - 1);
-                    let frac = (pos_fp & 0xFF) as i32;
+            while pos < max_pos {
+                let idx = pos.floor() as isize;
+                let frac = pos - (idx as f64);
 
-                    let l0 = samples[idx0 * 2] as i32;
-                    let r0 = samples[idx0 * 2 + 1] as i32;
-                    let l1 = samples[idx1 * 2] as i32;
-                    let r1 = samples[idx1 * 2 + 1] as i32;
+                let (l0, r0) = if idx <= 0 {
+                    (self.prev_in_l as f64, self.prev_in_r as f64)
+                } else {
+                    let i0 = (idx - 1) as usize;
+                    (samples[i0 * 2] as f64, samples[i0 * 2 + 1] as f64)
+                };
 
-                    let l_interp = (l0 + (((l1 - l0) * frac) >> 8)) as i16;
-                    let r_interp = (r0 + (((r1 - r0) * frac) >> 8)) as i16;
+                let i1 = (idx.max(0) as usize).min(num_frames - 1);
+                let l1 = samples[i1 * 2] as f64;
+                let r1 = samples[i1 * 2 + 1] as f64;
 
-                    self.pending_queue.push_back(l_interp);
-                    self.pending_queue.push_back(r_interp);
+                let l_interp = (l0 + (l1 - l0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+                let r_interp = (r0 + (r1 - r0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+
+                self.pending_queue.push_back(l_interp);
+                self.pending_queue.push_back(r_interp);
+                pos += step;
+            }
+
+            self.resample_phase = pos - max_pos;
+            self.prev_in_l = samples[(num_frames - 1) * 2];
+            self.prev_in_r = samples[(num_frames - 1) * 2 + 1];
+
+            // Se a fila passar muito do limite (ex.: clock 2x ou stall), descarta excesso antigo mantendo alinhamento L/R
+            if self.pending_queue.len() > MAX_PENDING_SAMPLES {
+                let mut drop_count = self.pending_queue.len() - (TARGET_BUFFERED_SAMPLES as usize);
+                drop_count &= !1; // preserva par estéreo L/R
+                for _ in 0..drop_count {
+                    self.pending_queue.pop_front();
                 }
             }
 
-            // Pré-carrega 2 blocos (~46ms) antes de começar a enviar, evitando engasgo inicial
+            // Pré-carrega 3 blocos (~70ms) antes de começar a enviar, evitando engasgo/underrun inicial
             if !self.started {
-                if self.pending_queue.len() < BUFFER_SAMPLES * 2 {
+                if self.pending_queue.len() < BUFFER_SAMPLES * 3 {
                     return;
                 }
                 self.started = true;
@@ -392,6 +429,7 @@ mod win_platform {
 }
 
 fn run_one_frame(cpu: &mut Cpu, bus: &mut Bus, clock_mult: f32) {
+    pgxp::begin_frame();
     const BATCH_INSTRS: usize = 16;
     const BATCH_CYCLES: u32 = 32;
     let batches_per_line = ((CYCLES_PER_SCANLINE as f32 * clock_mult) / (BATCH_CYCLES as f32)).max(1.0) as usize;
@@ -501,13 +539,18 @@ fn run_benchmark(args: &[String], bios_bytes: &[u8]) {
 
 fn boot_game(file_path: &str, bios_bytes: &[u8], cpu: &mut Cpu, bus: &mut Bus) -> bool {
     *cpu = Cpu::new();
+    pgxp::clear_pgxp_cache();
+    let analog = bus.controller.is_analog;
+    let graphics = bus.gpu.config;
     *bus = Bus::new(bios_bytes.to_vec());
+    bus.gpu.config = graphics;
+    bus.controller.is_analog = analog;
 
     let path = Path::new(file_path);
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
 
     match ext.as_str() {
-        "cue" | "bin" | "iso" => {
+        "cue" | "bin" | "iso" | "chd" => {
             println!("Carregando disco no drive: {}", file_path);
             if let Ok(disc) = Disc::open(file_path) {
                 bus.cdrom.disc = Some(disc);
@@ -743,6 +786,52 @@ fn find_ps1_bios() -> Option<(Vec<u8>, String)> {
     None
 }
 
+fn cycle(value: usize, count: usize, back: bool) -> usize {
+    (value + if back { count - 1 } else { 1 }) % count
+}
+
+fn adjust_volume(volume: u32, back: bool) -> u32 {
+    if back { volume.saturating_sub(10) } else { (volume + 10).min(100) }
+}
+
+fn adjust_video(window: &Window, c: &mut gpu::GpuConfig, display: &mut hub::DisplayMode,
+                aspect: &mut hub::AspectMode, row: usize, back: bool) {
+    use gpu::{InternalResolution::*, ShaderEffect::*, RenderMode};
+    if c.render_mode == RenderMode::Software && matches!(row, 2 | 4..=6) {
+        return;
+    }
+    match row {
+        0 => {
+            *display = if back { display.prev() } else { display.next() };
+            apply_window_mode(window, *display);
+        }
+        1 => {
+            *aspect = if back { aspect.prev() } else { aspect.next() };
+            c.widescreen_hack = *aspect == hub::AspectMode::WidescreenHack;
+        }
+        2 => {
+            let values = [Native1x, Hd2x, FullHd4x, Ultra6x];
+            let index = values.iter().position(|&v| v == c.internal_res).unwrap();
+            c.internal_res = values[cycle(index, values.len(), back)];
+        }
+        3 => c.aa_mode = cycle(c.aa_mode as usize, 3, back) as u8,
+        4 => {
+            c.pgxp_enabled = !c.pgxp_enabled;
+            if !c.pgxp_enabled { c.perspective_correct = false; }
+        }
+        5 => {
+            c.perspective_correct = !c.perspective_correct;
+            if c.perspective_correct { c.pgxp_enabled = true; }
+        }
+        6 => c.bilinear_filter = !c.bilinear_filter,
+        7 => {
+            let values = [None, Bilinear, CrtScanlines, BilinearCrt, RfNoise];
+            c.shader = values[cycle(c.shader as usize, values.len(), back)];
+        }
+        _ => {}
+    }
+}
+
 fn main() {
     #[cfg(target_os = "windows")]
     unsafe {
@@ -829,13 +918,22 @@ fn main() {
         },
     )
     .expect("Erro ao criar janela grafica!");
-    window.set_target_fps(60);
+    window.set_target_fps(0); // Controle de FPS feito pelo frame pacer de alta precisão (60.0 Hz)
 
     let is_dev_mode = env::args().any(|a| a == "--dev" || a == "-d");
     let mut monitor = PerformanceMonitor::new(is_dev_mode);
 
+    let mut settings = hub::EmulatorSettings::load();
+    bus.gpu.config = settings.graphics;
+    bus.controller.is_analog = settings.analog;
+    if settings.display_mode != hub::DisplayMode::Windowed {
+        apply_window_mode(&window, settings.display_mode);
+    }
     let mut canvas = vec![0u32; hub::CANVAS_WIDTH * hub::CANVAS_HEIGHT];
     let mut display_buffer = [0u32; TV_WIDTH * TV_HEIGHT];
+
+    #[cfg(target_os = "windows")]
+    let mut hw_renderer = gpu_hw::HwRenderer::new(window.get_window_handle(), bus.gpu.config.internal_res);
 
     let mut in_game_menu = false;
     let mut in_game_tab = 0usize;
@@ -845,19 +943,23 @@ fn main() {
     let mut frame_count = 0u64;
     let mut fps_timer = std::time::Instant::now();
     let mut fps_frames = 0u32;
+    const TARGET_FRAME_DUR: std::time::Duration = std::time::Duration::from_nanos(16_666_667); // 60.0 Hz exato
+    let mut next_frame_deadline = std::time::Instant::now() + TARGET_FRAME_DUR;
 
 
     let mut last_joy_buttons = 0u16;
     let mut game_start_instant: Option<std::time::Instant> = None;
-    let mut settings = hub::EmulatorSettings::load();
+
     let mut display_mode = settings.display_mode;
     let mut aspect_mode = settings.aspect_mode;
     let mut save_slot: usize = settings.save_slot;
     let mut audio_vol: u32 = settings.audio_vol;
     let mut in_welcome = !settings.welcome_completed;
     bus.gpu.config.widescreen_hack = aspect_mode == hub::AspectMode::WidescreenHack;
-    let mut cpu_clock_mode: u8 = 0;
-    let mut rumble_strength: u8 = 0;
+    let mut cpu_clock_mode = settings.clock;
+    let mut rumble_strength = settings.rumble;
+    let mut pending_action = false;
+    let mut feedback = "";
 
     let mut last_stick_left = false;
     let mut last_stick_right = false;
@@ -901,9 +1003,6 @@ fn main() {
         if window.is_key_pressed(Key::F12, minifb::KeyRepeat::No) {
             monitor.toggle();
         }
-        if window.is_key_pressed(Key::F12, minifb::KeyRepeat::No) {
-            monitor.toggle();
-        }
         if window.is_key_pressed(Key::F11, minifb::KeyRepeat::No) || alt_enter {
             display_mode = match display_mode {
                 hub::DisplayMode::Windowed => hub::DisplayMode::Fullscreen,
@@ -912,8 +1011,27 @@ fn main() {
             apply_window_mode(&window, display_mode);
         }
 
+        let tab_pressed = window.is_key_pressed(Key::Tab, minifb::KeyRepeat::No);
+        let shift = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+        let save_options = |s: &mut hub::EmulatorSettings, bus: &Bus, display, aspect, slot, volume, clock, rumble| {
+            s.graphics = bus.gpu.config;
+            s.display_mode = display;
+            s.aspect_mode = aspect;
+            s.save_slot = slot;
+            s.audio_vol = volume;
+            s.clock = clock;
+            s.rumble = rumble;
+            s.analog = bus.controller.is_analog;
+            s.save();
+        };
         match app_mode {
             AppMode::Hub => {
+                #[cfg(target_os = "windows")]
+                if let Some(hw) = &mut hw_renderer {
+                    hw.set_visible(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+                next_frame_deadline = std::time::Instant::now() + TARGET_FRAME_DUR;
                 let left = window.is_key_pressed(Key::Left, minifb::KeyRepeat::No)
                     || (joy_just_pressed & 0x0004) != 0 || stick_just_left;
                 let right = window.is_key_pressed(Key::Right, minifb::KeyRepeat::No)
@@ -923,7 +1041,7 @@ fn main() {
                 let down = window.is_key_pressed(Key::Down, minifb::KeyRepeat::No)
                     || (joy_just_pressed & 0x0002) != 0 || stick_just_down;
 
-                let confirm = window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No)
+                let confirm = (!alt_enter && window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No))
                     || (joy_just_pressed & 0x1000) != 0; // A / Enter
                 let cancel = window.is_key_pressed(Key::Escape, minifb::KeyRepeat::No)
                     || (joy_just_pressed & 0x2000) != 0; // B / Esc
@@ -968,8 +1086,8 @@ fn main() {
 
                 if hub_state.in_settings_menu {
                     // Modal de Configurações Avançadas (START no Hub)
-                    let lb = page_prev || window.is_key_pressed(Key::Key1, minifb::KeyRepeat::No);
-                    let rb = page_next || window.is_key_pressed(Key::Key2, minifb::KeyRepeat::No);
+                    let lb = page_prev || (tab_pressed && shift) || window.is_key_pressed(Key::Key1, minifb::KeyRepeat::No);
+                    let rb = page_next || (tab_pressed && !shift) || window.is_key_pressed(Key::Key2, minifb::KeyRepeat::No);
                     if lb {
                         hub_state.settings_tab = if hub_state.settings_tab == 0 { 3 } else { hub_state.settings_tab - 1 };
                         hub_state.settings_row = 0;
@@ -979,104 +1097,30 @@ fn main() {
                         hub_state.settings_row = 0;
                     }
 
-                    let max_rows = match hub_state.settings_tab {
-                        0 => 7,
-                        1 => 4,
-                        2 => 5,
-                        3 => 4,
-                        _ => 1,
-                    };
-                    if up && hub_state.settings_row > 0 { hub_state.settings_row -= 1; }
-                    if down && hub_state.settings_row + 1 < max_rows { hub_state.settings_row += 1; }
-
+                    let count = [8, 1, 5, 2][hub_state.settings_tab];
+                    if up || down { hub_state.settings_row = cycle(hub_state.settings_row, count, up); }
                     if left || right || confirm {
-                        match hub_state.settings_tab {
-                            0 => match hub_state.settings_row {
-                                0 => {
-                                    display_mode = if left { display_mode.prev() } else { display_mode.next() };
-                                    apply_window_mode(&window, display_mode);
-                                }
-                                1 => {
-                                    aspect_mode = if left { aspect_mode.prev() } else { aspect_mode.next() };
-                                    bus.gpu.config.widescreen_hack = aspect_mode == hub::AspectMode::WidescreenHack;
-                                }
-                                2 => {
-                                    bus.gpu.config.internal_res = match bus.gpu.config.internal_res {
-                                        gpu::InternalResolution::Native1x => gpu::InternalResolution::Hd2x,
-                                        gpu::InternalResolution::Hd2x => gpu::InternalResolution::FullHd4x,
-                                        gpu::InternalResolution::FullHd4x => gpu::InternalResolution::Native1x,
-                                    };
-                                }
-                                3 => {
-                                    bus.gpu.config.pgxp_enabled = !bus.gpu.config.pgxp_enabled;
-                                }
-                                4 => {
-                                    bus.gpu.config.perspective_correct = !bus.gpu.config.perspective_correct;
-                                }
-                                5 => {
-                                    bus.gpu.config.bilinear_filter = !bus.gpu.config.bilinear_filter;
-                                }
-                                6 => {
-                                    bus.gpu.config.shader = match bus.gpu.config.shader {
-                                        gpu::ShaderEffect::None => gpu::ShaderEffect::Bilinear,
-                                        gpu::ShaderEffect::Bilinear => gpu::ShaderEffect::CrtScanlines,
-                                        gpu::ShaderEffect::CrtScanlines => gpu::ShaderEffect::BilinearCrt,
-                                        gpu::ShaderEffect::BilinearCrt => gpu::ShaderEffect::RfNoise,
-                                        gpu::ShaderEffect::RfNoise => gpu::ShaderEffect::None,
-                                    };
-                                }
-                                _ => {}
+                        match (hub_state.settings_tab, hub_state.settings_row) {
+                            (0, row) => adjust_video(&window, &mut bus.gpu.config, &mut display_mode, &mut aspect_mode, row, left),
+                            (1, _) => audio_vol = adjust_volume(audio_vol, left),
+                            (2, 0) => bus.gpu.config.render_mode = match bus.gpu.config.render_mode {
+                                gpu::RenderMode::Hardware => gpu::RenderMode::Software,
+                                gpu::RenderMode::Software => gpu::RenderMode::Hardware,
                             },
-                            1 => match hub_state.settings_row {
-                                0 => {
-                                    audio_vol = if left {
-                                        if audio_vol >= 20 { audio_vol - 20 } else { 100 }
-                                    } else {
-                                        if audio_vol <= 80 { audio_vol + 20 } else { 0 }
-                                    };
-                                }
-                                1 => {}
-                                2 => {}
-                                3 => {}
-                                _ => {}
-                            },
-                            2 => match hub_state.settings_row {
-                                0 => {
-                                    bus.gpu.config.render_mode = match bus.gpu.config.render_mode {
-                                        gpu::RenderMode::Hardware => gpu::RenderMode::Software,
-                                        gpu::RenderMode::Software => gpu::RenderMode::Hardware,
-                                    };
-                                }
-                                1 => cpu_clock_mode = (cpu_clock_mode + 1) % 3,
-                                2 => save_slot = (save_slot + 1) % 5,
-                                3 => {
-                                    let isos_dir = hub::get_documents_isos_dir();
-                                    let _ = std::process::Command::new("explorer").arg(&isos_dir).spawn();
-                                }
-                                4 => {
-                                    let bios_dir = hub::get_documents_bios_dir();
-                                    let _ = std::process::Command::new("explorer").arg(&bios_dir).spawn();
-                                }
-                                _ => {}
-                            },
-                            3 => match hub_state.settings_row {
-                                0 => {}
-                                1 => bus.controller.is_analog = !bus.controller.is_analog,
-                                2 => rumble_strength = (rumble_strength + 1) % 3,
-                                3 => {}
-                                _ => {}
-                            },
+                            (2, 1) => cpu_clock_mode = cycle(cpu_clock_mode as usize, 3, left) as u8,
+                            (2, 2) => save_slot = cycle(save_slot, 5, left),
+                            (2, row) if confirm => {
+                                let dir = if row == 3 { hub::get_documents_isos_dir() } else { hub::get_documents_bios_dir() };
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                            (3, 0) => bus.controller.is_analog = !bus.controller.is_analog,
+                            (3, 1) => rumble_strength = cycle(rumble_strength as usize, 3, left) as u8,
                             _ => {}
                         }
                     }
-
-                    if cancel {
+                    if cancel || settings_btn {
                         hub_state.in_settings_menu = false;
-                        settings.display_mode = display_mode;
-                        settings.aspect_mode = aspect_mode;
-                        settings.save_slot = save_slot;
-                        settings.audio_vol = audio_vol;
-                        settings.save();
+                        save_options(&mut settings, &bus, display_mode, aspect_mode, save_slot, audio_vol, cpu_clock_mode, rumble_strength);
                     }
 
                     hub::render_advanced_settings_menu(
@@ -1091,9 +1135,10 @@ fn main() {
                         audio_vol,
                         cpu_clock_mode,
                         rumble_strength,
+                        bus.controller.is_analog,
                     );
                     window.update_with_buffer(&canvas, hub::CANVAS_WIDTH, hub::CANVAS_HEIGHT).expect("Erro ao atualizar tela!");
-                                        continue;
+                    continue;
                 }
 
                 if hub_state.in_detail_card {
@@ -1146,7 +1191,7 @@ fn main() {
                         hub::render_game_detail_card(&mut canvas, &games[sel_idx], gamepad_connected, hub_state.detail_cursor);
                     }
                     window.update_with_buffer(&canvas, hub::CANVAS_WIDTH, hub::CANVAS_HEIGHT).expect("Erro ao atualizar tela!");
-                                        continue;
+                    continue;
                 }
 
                 if hub_state.in_search_mode {
@@ -1275,16 +1320,31 @@ fn main() {
                 let esc_pressed = window.is_key_pressed(Key::Escape, minifb::KeyRepeat::No);
                 let f3_pressed = window.is_key_pressed(Key::F3, minifb::KeyRepeat::No);
 
+                let was_paused = in_game_menu;
                 if hold_triggered || esc_pressed || f3_pressed {
+                    pending_action = false;
+                    feedback = "";
                     in_game_menu = !in_game_menu;
                     in_game_tab = 0;
                     in_game_cursor = 0;
-                    start_hold_frames = 0;
                 }
 
+                if was_paused && !in_game_menu {
+                    save_options(&mut settings, &bus, display_mode, aspect_mode, save_slot, audio_vol, cpu_clock_mode, rumble_strength);
+                }
                 if in_game_menu {
-                    let page_prev = (joy_just_pressed & 0x0100) != 0 || window.is_key_pressed(Key::Key1, minifb::KeyRepeat::No);
-                    let page_next = (joy_just_pressed & 0x0200) != 0 || window.is_key_pressed(Key::Key2, minifb::KeyRepeat::No);
+                    fps_timer = std::time::Instant::now();
+                    fps_frames = 0;
+                    #[cfg(target_os = "windows")]
+                    if !was_paused { win_platform::set_xbox_rumble(0, 0); }
+                    #[cfg(target_os = "windows")]
+                    if let Some(hw) = &mut hw_renderer {
+                        hw.set_visible(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    next_frame_deadline = std::time::Instant::now() + TARGET_FRAME_DUR;
+                    let page_prev = (tab_pressed && shift) || window.is_key_pressed(Key::PageUp, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0100) != 0 || window.is_key_pressed(Key::Key1, minifb::KeyRepeat::No);
+                    let page_next = (tab_pressed && !shift) || window.is_key_pressed(Key::PageDown, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0200) != 0 || window.is_key_pressed(Key::Key2, minifb::KeyRepeat::No);
 
                     if page_prev {
                         in_game_tab = if in_game_tab == 0 { 2 } else { in_game_tab - 1 };
@@ -1295,111 +1355,78 @@ fn main() {
                         in_game_cursor = 0;
                     }
 
-                    let up = window.is_key_pressed(Key::Up, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0001) != 0;
-                    let down = window.is_key_pressed(Key::Down, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0002) != 0;
-                    let left = window.is_key_pressed(Key::Left, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0004) != 0;
-                    let right = window.is_key_pressed(Key::Right, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0008) != 0;
-                    let confirm = window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No) || (joy_just_pressed & 0x1000) != 0;
+                    let up = stick_just_up || window.is_key_pressed(Key::Up, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0001) != 0;
+                    let down = stick_just_down || window.is_key_pressed(Key::Down, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0002) != 0;
+                    let left = stick_just_left || window.is_key_pressed(Key::Left, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0004) != 0;
+                    let right = stick_just_right || window.is_key_pressed(Key::Right, minifb::KeyRepeat::No) || (joy_just_pressed & 0x0008) != 0;
+                    let confirm = (!alt_enter && window.is_key_pressed(Key::Enter, minifb::KeyRepeat::No)) || (joy_just_pressed & 0x1000) != 0;
                     let cancel = (joy_just_pressed & 0x2000) != 0;
 
-                    let max_cursor = match in_game_tab { 0 => 5, 1 => 5, _ => 0 };
-                    if up && in_game_cursor > 0 { in_game_cursor -= 1; }
-                    if down && in_game_cursor < max_cursor { in_game_cursor += 1; }
-
+                    let count = [6, 8, 1][in_game_tab];
+                    if up || down { in_game_cursor = cycle(in_game_cursor, count, up); }
+                    if page_prev || page_next || up || down || left || right {
+                        pending_action = false;
+                        feedback = "";
+                    }
+                    let state_file = format!("{}_slot{}.state", current_game_title, save_slot + 1);
                     if cancel {
                         in_game_menu = false;
-                        start_hold_frames = 0;
-                    } else if confirm || left || right {
-                        match in_game_tab {
-                            0 => {
-                                // ABA 1. PARTIDA
-                                match in_game_cursor {
-                                    0 => in_game_menu = false, // Continuar
-                                    1 => {
-                                        // Salvar Estado
-                                        let save_file = format!("{}_slot{}.state", current_game_title, save_slot + 1);
-                                        let _ = savestate::save_state(&save_file, &cpu, &bus);
-                                        println!(">>> Estado salvo no Slot {}!", save_slot + 1);
-                                    }
-                                    2 => {
-                                        // Carregar Estado
-                                        let save_file = format!("{}_slot{}.state", current_game_title, save_slot + 1);
-                                        if savestate::load_state(&save_file, &mut cpu, &mut bus).is_ok() {
-                                            println!(">>> Estado carregado do Slot {}!", save_slot + 1);
-                                            in_game_menu = false;
-                                        }
-                                    }
-                                    3 => save_slot = (save_slot + 1) % 5,
-                                    4 => {
-                                        // Reiniciar console
-                                        boot_game(&current_game_path, &bios_bytes, &mut cpu, &mut bus);
-                                        in_game_menu = false;
-                                    }
-                                    5 => {
-                                        // Sair para o Hub
-                                        if let Some(st) = game_start_instant {
-                                            let played_secs = st.elapsed().as_secs();
-                                            if let Some(pos) = games.iter().position(|g| g.clean_title == current_game_title) {
-                                                games[pos].stats.play_time_seconds += played_secs;
-                                                hub::save_game_stats(&games[pos].raw_name, &games[pos].stats);
-                                            }
-                                        }
-                                        app_mode = AppMode::Hub;
-                                        in_game_menu = false;
-                                        games = hub::scan_games();
-                                        hub_state.rebuild_filter(&games);
-                                    }
-                                    _ => {}
-                                }
+                    } else if left || right || confirm {
+                        match (in_game_tab, in_game_cursor) {
+                            (1, row) => adjust_video(&window, &mut bus.gpu.config, &mut display_mode, &mut aspect_mode, row, left),
+                            (2, _) => audio_vol = adjust_volume(audio_vol, left),
+                            (0, 3) => save_slot = cycle(save_slot, 5, left),
+                            (0, _) if !confirm => {}
+                            (0, 0) => in_game_menu = false,
+                            (0, row) if !pending_action && (row >= 4 || (row == 1 || row == 2) && Path::new(&state_file).exists()) => {
+                                pending_action = true;
+                                feedback = match row {
+                                    1 => "Substituir o salvamento? Confirme outra vez.",
+                                    2 => "Carregar e perder o progresso atual? Confirme outra vez.",
+                                    4 => "Reiniciar o jogo? Confirme outra vez.",
+                                    _ => "Voltar a biblioteca sem salvar? Confirme outra vez.",
+                                };
                             }
-                            1 => {
-                                // ABA 2. VIDEO (IN-GAME)
-                                match in_game_cursor {
-                                    0 => {
-                                        display_mode = if left { display_mode.prev() } else { display_mode.next() };
-                                        apply_window_mode(&window, display_mode);
-                                    }
-                                    1 => {
-                                        aspect_mode = if left { aspect_mode.prev() } else { aspect_mode.next() };
-                                        bus.gpu.config.widescreen_hack = aspect_mode == hub::AspectMode::WidescreenHack;
-                                    }
-                                    2 => {
-                                        bus.gpu.config.internal_res = match bus.gpu.config.internal_res {
-                                            gpu::InternalResolution::Native1x => gpu::InternalResolution::Hd2x,
-                                            gpu::InternalResolution::Hd2x => gpu::InternalResolution::FullHd4x,
-                                            gpu::InternalResolution::FullHd4x => gpu::InternalResolution::Native1x,
-                                        };
-                                    }
-                                    3 => bus.gpu.config.pgxp_enabled = !bus.gpu.config.pgxp_enabled,
-                                    4 => bus.gpu.config.bilinear_filter = !bus.gpu.config.bilinear_filter,
-                                    5 => {
-                                        bus.gpu.config.shader = match bus.gpu.config.shader {
-                                            gpu::ShaderEffect::None => gpu::ShaderEffect::Bilinear,
-                                            gpu::ShaderEffect::Bilinear => gpu::ShaderEffect::CrtScanlines,
-                                            gpu::ShaderEffect::CrtScanlines => gpu::ShaderEffect::BilinearCrt,
-                                            gpu::ShaderEffect::BilinearCrt => gpu::ShaderEffect::RfNoise,
-                                            gpu::ShaderEffect::RfNoise => gpu::ShaderEffect::None,
-                                        };
-                                    }
-                                    _ => {}
-                                }
+                            (0, 1) => {
+                                pending_action = false;
+                                feedback = if savestate::save_state(&state_file,&cpu,&bus).is_ok() {
+                                    "Partida salva."
+                                } else { "Nao foi possivel salvar a partida." };
                             }
-                            2 => {
-                                // ABA 3. AUDIO (IN-GAME)
-                                if in_game_cursor == 0 {
-                                    audio_vol = if left {
-                                        if audio_vol >= 20 { audio_vol - 20 } else { 100 }
-                                    } else {
-                                        if audio_vol <= 80 { audio_vol + 20 } else { 0 }
-                                    };
+                            (0, 2) => {
+                                pending_action = false;
+                                if !Path::new(&state_file).exists() {
+                                    feedback = "Espaco vazio. Escolha outro espaco.";
+                                } else if savestate::load_state(&state_file, &mut cpu, &mut bus).is_ok() {
+                                    in_game_menu = false;
+                                } else { feedback = "Nao foi possivel carregar a partida."; }
+                            }
+                            (0, 4) => {
+                                boot_game(&current_game_path, &bios_bytes, &mut cpu, &mut bus);
+                                in_game_menu = false;
+                            }
+                            (0, 5) => {
+                                if let Some(st) = game_start_instant {
+                                    let played_secs = st.elapsed().as_secs();
+                                    if let Some(pos) = games.iter().position(|g| g.clean_title == current_game_title) {
+                                        games[pos].stats.play_time_seconds += played_secs;
+                                        hub::save_game_stats(&games[pos].raw_name, &games[pos].stats);
+                                    }
                                 }
+                                app_mode = AppMode::Hub;
+                                in_game_menu = false;
+                                games = hub::scan_games();
+                                hub_state.rebuild_filter(&games);
                             }
                             _ => {}
                         }
                     }
-
-                    let state_file = format!("{}_slot{}.state", current_game_title, save_slot + 1);
-                    let has_save = Path::new(&state_file).exists();
+                    if !in_game_menu {
+                        save_options(&mut settings, &bus, display_mode, aspect_mode, save_slot, audio_vol, cpu_clock_mode, rumble_strength);
+                        window.update();
+                        continue;
+                    }
+                    let has_save = in_game_tab == 0 && Path::new(&format!("{}_slot{}.state", current_game_title, save_slot + 1)).exists();
 
                     hub::render_in_game_menu(
                         &mut canvas,
@@ -1413,9 +1440,10 @@ fn main() {
                         aspect_mode,
                         save_slot,
                         audio_vol,
+                        feedback,
                     );
                     window.update_with_buffer(&canvas, hub::CANVAS_WIDTH, hub::CANVAS_HEIGHT).expect("Erro ao atualizar tela!");
-                                        continue;
+                    continue;
                 }
 
                 // Emulação Ativa a 60 FPS
@@ -1429,10 +1457,14 @@ fn main() {
                 if let Some(player) = &mut audio_player {
                     if audio_vol > 0 {
                         let vol_pct = audio_vol as i32;
-                        let scaled: Vec<i16> = bus.spu.audio_out.iter().map(|&s| {
-                            ((s as i32 * vol_pct) / 100).clamp(-32768, 32767) as i16
-                        }).collect();
-                        player.submit_samples(&scaled);
+                        if audio_vol < 100 {
+                            for sample in &mut bus.spu.audio_out {
+                                *sample = (*sample as i32 * vol_pct / 100) as i16;
+                            }
+                        }
+                        player.submit_samples(&bus.spu.audio_out);
+                    } else {
+                        player.reset();
                     }
                 }
                 bus.spu.audio_out.clear();
@@ -1440,22 +1472,52 @@ fn main() {
                 #[cfg(target_os = "windows")]
                 {
                     let (l_rumble, r_rumble) = bus.controller.get_rumble();
-                    win_platform::set_xbox_rumble(l_rumble, r_rumble);
+                    let shift = [0, 1, 16][rumble_strength as usize];
+                    win_platform::set_xbox_rumble(((l_rumble as u32) >> shift) as u16, ((r_rumble as u32) >> shift) as u16);
                 }
 
-                // Renderiza GPU nativa PS1
-                bus.gpu.render_to_display_buffer(&mut display_buffer);
+                // Renderiza e apresenta na GPU real (wgpu DX12/Vulkan) em 1x/2x/4x/6x sem cópia CPU!
+                #[cfg(target_os = "windows")]
+                let rendered_by_gpu = if let Some(hw) = &mut hw_renderer {
+                    let ok = hw.render_frame(&mut bus.gpu, aspect_mode);
+                    window.update();
+                    ok
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "windows"))]
+                let rendered_by_gpu = false;
 
-                // Blita o jogo no Canvas 16:9 512x288 do Arcade Hub
-                blit_ps1_to_canvas(&display_buffer, &mut canvas, aspect_mode);
-
-                window
-                    .update_with_buffer(&canvas, hub::CANVAS_WIDTH, hub::CANVAS_HEIGHT)
-                    .expect("Erro ao atualizar tela do jogo!");
+                if !rendered_by_gpu {
+                    bus.gpu.reset_hw_frame();
+                    bus.gpu.render_to_display_buffer(&mut display_buffer);
+                    blit_ps1_to_canvas(&display_buffer, &mut canvas, aspect_mode);
+                    window
+                        .update_with_buffer(&canvas, hub::CANVAS_WIDTH, hub::CANVAS_HEIGHT)
+                        .expect("Erro ao atualizar tela do jogo!");
+                }
 
                 if monitor.is_open() && (frame_count % 6 == 0) {
                     let current_fps = (fps_frames as f32) / fps_timer.elapsed().as_secs_f32().max(0.001);
                     monitor.update(&cpu, &bus, current_fps, emu_duration);
+                }
+
+                // Frame pacer híbrido (sleep + spin fino nos últimos ~1.5ms) para cravar 60.0 FPS sem variar
+                let now = std::time::Instant::now();
+                if next_frame_deadline > now {
+                    let remaining = next_frame_deadline - now;
+                    if remaining > std::time::Duration::from_millis(2) {
+                        std::thread::sleep(remaining - std::time::Duration::from_millis(2));
+                    }
+                    while std::time::Instant::now() < next_frame_deadline {
+                        std::hint::spin_loop();
+                    }
+                    next_frame_deadline += TARGET_FRAME_DUR;
+                } else if now - next_frame_deadline > std::time::Duration::from_millis(34) {
+                    // Evita acelerar acima de 60 FPS após loading/pausa
+                    next_frame_deadline = now + TARGET_FRAME_DUR;
+                } else {
+                    next_frame_deadline += TARGET_FRAME_DUR;
                 }
 
                 frame_count += 1;
